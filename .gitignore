@@ -1,0 +1,5 @@
+.env
+preferences.json
+logs/
+__pycache__/
+tests/_tmp_prefs.json

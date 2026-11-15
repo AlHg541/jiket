@@ -1,0 +1,6 @@
+requests>=2.31
+playwright>=1.44          # used ONLY for the login step (headless Chromium)
+tzdata>=2024.1            # time zone database (needed on Windows for Asia/Tehran)
+# optional: correct right-to-left Persian in the console
+arabic-reshaper>=3.0
+python-bidi>=0.4.2
