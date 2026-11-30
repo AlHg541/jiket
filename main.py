@@ -27,6 +27,7 @@ LOG_DIR = HERE / "logs"
 
 from engine import (TEHRAN, EngineConfig, Status, Timing, credit_warning, fmt_remaining,  # noqa: E402
                     opening_time, run_reservation)
+from settings import load_settings  # noqa: E402
 from iut_api import BASE_URL, IUTClient, IUTError, LoginError  # noqa: E402
 from prefs import (build_preferences, fa, interactive_edit, load_preferences,  # noqa: E402
                    render_all, save_preferences)
@@ -71,7 +72,12 @@ def get_credentials() -> tuple[str, str]:
     return user, pw
 
 
-def make_client(headless: bool = True) -> IUTClient:
+def make_client(headless: bool = True, manual: bool = False) -> IUTClient:
+    if manual:
+        print("Manual login: a browser window will open. Log in there and solve the captcha.")
+        return IUTClient(BASE_URL, username=os.environ.get("IUT_USERNAME") or None,
+                         password=os.environ.get("IUT_PASSWORD") or None, interactive=True,
+                         notify=lambda m: print("\a" + m))
     user, pw = get_credentials()
     return IUTClient(BASE_URL, username=user, password=pw, headless=headless)
 
@@ -101,10 +107,14 @@ def show_credit(client: IUTClient) -> None:
         print("\n  !!! " + w + "\n")
 
 
+def manual_login(args) -> bool:
+    return bool(getattr(args, "manual_login", False)) or load_settings().login_mode == "manual"
+
+
 # --------------------------------------------------------------------------- option 1
 def cmd_prefs(args) -> None:
     setup_logging("prefs")
-    client = make_client(headless=not args.show_browser)
+    client = make_client(headless=not args.show_browser, manual=manual_login(args))
     login_or_exit(client)
     show_credit(client)
     print("\nReading next week's menu ...")
@@ -151,7 +161,7 @@ def cmd_reserve(args) -> None:
         print("All days are empty - nothing to reserve.")
         return
 
-    client = make_client(headless=not args.show_browser)
+    client = make_client(headless=not args.show_browser, manual=manual_login(args))
     login_or_exit(client)                       # fail early on a typo, not at 18:29
     show_credit(client)
 
@@ -162,12 +172,13 @@ def cmd_reserve(args) -> None:
         target = datetime.strptime(args.at, "%Y-%m-%d %H:%M:%S").replace(tzinfo=TEHRAN)
         already_open = False
     else:
-        target, already_open = opening_time(now)
+        st_ = load_settings()
+        target, already_open = opening_time(now, weekday=st_.open_weekday, hour=st_.open_hour, minute=st_.open_minute)
     if already_open and not args.now:
         ans = input(f"Registration opened {int((now - target).total_seconds() // 60)} min ago "
                     f"({target:%a %H:%M} Tehran). Start trying NOW? [Y/n] ").strip().lower()
         if ans == "n":
-            target = opening_time(now + timedelta(hours=5))[0]
+            target = opening_time(now + timedelta(hours=5), weekday=st_.open_weekday, hour=st_.open_hour, minute=st_.open_minute)[0]
             already_open = False
         else:
             target = now
@@ -221,7 +232,7 @@ def print_summary(plans, actual) -> None:
 # --------------------------------------------------------------------------- misc
 def cmd_check(args) -> None:
     setup_logging("check")
-    client = make_client(headless=not args.show_browser)
+    client = make_client(headless=not args.show_browser, manual=manual_login(args))
     login_or_exit(client)
     print("Login OK.")
     show_credit(client)
@@ -234,7 +245,7 @@ def menu(args) -> None:
     while True:
         print("\n==== IUT dining ====")
         print(" 1) Get & adjust preferences")
-        print(" 2) Reserve food (waits for Monday 18:30, then goes)")
+        print(" 2) Reserve food (waits for the opening, then goes)")
         print(" 0) Test login / show credit")
         print(" q) Quit")
         c = input("> ").strip().lower()
@@ -256,13 +267,14 @@ def main() -> None:
     load_env()
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("command", nargs="?", choices=["prefs", "reserve", "check"])
-    ap.add_argument("--now", action="store_true", help="reserve: start immediately, don't wait for Monday 18:30")
+    ap.add_argument("--now", action="store_true", help="reserve: start immediately, don't wait for the opening time")
     ap.add_argument("--at", metavar="'YYYY-MM-DD HH:MM:SS'", help="reserve: start at this Tehran time instead")
     ap.add_argument("--dry-run", action="store_true", help="reserve: do everything except sending reservations")
     ap.add_argument("--sequential", action="store_true", help="reserve: one day at a time instead of in parallel")
     ap.add_argument("--deadline", type=float, default=15.0, metavar="MIN",
                     help="reserve: give up this many minutes after the start (default 15)")
     ap.add_argument("--show-browser", action="store_true", help="show the browser window during login")
+    ap.add_argument("--manual-login", action="store_true", help="log in yourself in a browser window (captcha)")
     args = ap.parse_args()
     try:
         {"prefs": cmd_prefs, "reserve": cmd_reserve, "check": cmd_check, None: menu}[args.command](args)

@@ -52,7 +52,9 @@ class Site:
         self.full = set()               # (food_id, self_id) that are sold out
         self.session_valid = True
         self.behaviours = []            # consumed one per POST: 503 / html / lost / garbage / slow_apply / empty
-        self.open_at = 0.0              # POSTs before this epoch get a "not open" refusal
+        self.open_at = 0.0              # POSTs before this epoch get a "not open" refusal; the menu says 'closed'
+        self.state_override = None      # (title, number) to show instead of open/closed
+        self.post_times = []
         self.cancel_applies_on_fail = False
         self.reservations = {}          # date -> dict
         self.posts = []                 # log of every POST body
@@ -77,8 +79,17 @@ class Site:
         self.credit -= item["Price"]
         return self.reservations[date]
 
-    def week_json(self, week):
+    def week_json(self, week, next_week=False):
         out = json.loads(json.dumps(week))
+        if next_week:
+            if self.state_override:
+                title, num = self.state_override
+            elif time.time() < self.open_at:
+                title, num = "خارج از محدوده برنامه زمانبندی رزرو", 1
+            else:
+                title, num = "فعال", 0
+            for day in out:
+                day["Meals"][1]["MealState"], day["Meals"][1]["MealStateTitle"] = num, title
         for day in out:
             r = self.reservations.get(day["DayDate"])
             if r:
@@ -178,7 +189,7 @@ class Handler(BaseHTTPRequestHandler):
                 if nav == "0":
                     return self._send(200, json.dumps(self.site.week_json(self.site.cur_week), ensure_ascii=False))
                 if nav == "7" and last == "1405/08/16":
-                    return self._send(200, json.dumps(self.site.week_json(self.site.next_week), ensure_ascii=False))
+                    return self._send(200, json.dumps(self.site.week_json(self.site.next_week, True), ensure_ascii=False))
         self._send(404, "nope")
 
     def do_POST(self):
@@ -190,6 +201,7 @@ class Handler(BaseHTTPRequestHandler):
         site = self.site
         with site.lock:
             site.posts.append(items)
+            site.post_times.append(time.time())
             beh = site.behaviours.pop(0) if site.behaviours else None
             if beh == "503":
                 return self._send(503, "busy")

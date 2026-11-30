@@ -1,49 +1,79 @@
-# IUT dining - API client + Monday-18:30 auto-reservation
+# IUT dining - terminal UI (100% vibe coded)
 
-## Setup (once)
 ```
-pip install -r requirements.txt
-playwright install chromium
-copy .env.example .env        (Windows)   |   cp .env.example .env   (Linux/Mac)
+py tui.py            (or double-click run.bat; Windows Terminal looks best)
 ```
-Then open `.env` and put your dining-site **username and password** there. That is the
-only place credentials go. They are read locally and sent only to dining.iut.ac.ir.
 
-First run: `python main.py check` - logs in, prints your credit and next week's menu status.
+No new packages: same requirements as before (`requests`, `playwright`, `tzdata`, and optionally
+`arabic-reshaper` + `python-bidi` for correct Persian text). The login uses the Edge/Chrome already on your PC.
 
-## Use
-`python main.py` opens a menu:
+## Login (the site now has a captcha)
 
-| Option | What it does |
-|---|---|
-| **1** Get & adjust preferences | Reads next week's lunch menu, ranks it with your rules, lets you edit, saves `preferences.json`. Warns if credit < 1,450,000. |
-| **2** Reserve food | Logs in immediately (so a typo shows up now, not at 18:29), waits for Monday 18:30 Tehran time, then reserves Sat-Wed lunches in your order. |
-| **0** Test login | Same as `check`. |
+**Manual login (default):** when you start, a browser window (your Edge/Chrome) opens on the site's login page.
+Log in there yourself - username, password, captcha, login button. The program continues by itself the moment you
+are logged in, takes over that session, and the window closes. No password is needed in `.env` for this mode
+(if you have one it is only typed into the form for convenience; nothing is submitted for you).
 
-Shortcuts: `python main.py prefs`, `python main.py reserve`.
-Useful flags for `reserve`: `--dry-run` (do everything except send reservations),
-`--now` (start immediately), `--at "2026-11-16 18:30:00"` (Tehran time),
-`--sequential` (one day at a time), `--deadline 15` (minutes to keep trying).
+- Do this a few minutes before the opening, then leave the program running: it checks the site every 20-30 s,
+  which also keeps your session alive. It never opens a login window right before the opening on its own.
+- If the session dies later, the program rings the terminal bell, writes a line in the log and opens the window
+  again - you need to be at the PC for that.
+- Main menu: **Log in again** (new browser login now) and **Login mode** (switch to AUTOMATIC, where the script types
+  your password from `.env` in a hidden browser - only works while the site has no captcha). The choice is saved in
+  `settings.json`. Wrong passwords are never retried automatically in automatic mode.
+- Plain command line: `py main.py --manual-login`.
 
-**Try it safely first:** `python main.py reserve --now --dry-run`.
+## Screens
 
-## Default ranking (per day)
-1 asman high - 2 kaj high - 3 mah high - 4 shaher high - 5 kaj low, then mah low -
-6 shaher low, then asman low - 7 central self high.
-"high" = most expensive normal food of that restaurant that day, "low" = cheapest.
-The generic "انتخاب و تسویه در محل" option is a separate "pay" tier: not in the defaults, but you can add it.
+- **Main menu** - login, credit (red warning below 1,450,000), time until the next opening.
+  1. **Get & adjust preferences** - reads next week's menu, ranks it with your rules, opens the editor.
+  2. **Reserve food** - setup screen, then a live screen with a countdown, per-day status and a log.
+  3. **Check connection / credit**.
+  4. **Log in again** 5. **Login mode** (manual/automatic) 6. **Quit**
 
-### Editor commands (inside a day)
-`order 3 1 2` (omitted items are removed) - `up 3` / `down 2` - `del 2 4` - `menu` (everything on that day's menu) -
-`add 7` / `add 7 2` - `skip` - `reset` - `done`. At the top level: day number, `policy`, `reset all`, `save`, `quit`.
+## Preferences editor
 
-## How reservation behaves
-* Waits with keep-alive pings, does a fresh login 3 min before, pre-warms 45 s before (token, menu, credit, clock check), starts 0.35 s early.
-* "Full" (StateCode 12) -> next preference instantly. Not enough credit -> next preference.
-* Timeouts, 5xx, HTML pages, broken JSON, lost replies -> asks the server what the day looks like **before** retrying, so nothing is double-booked.
-* Existing reservation: replaced only by something you ranked higher (cancel+add in one request). `policy keep` leaves existing ones alone.
-* Gives up after `--deadline` minutes; the final result is read back from the server and printed.
-* Logs: `logs/reserve-*.log` (every server message). Send me that file if something misbehaves.
+| Key                | Action                                                                  |
+| ------------------ | ----------------------------------------------------------------------- |
+| Up / Down          | select a choice                                                         |
+| Left / Right / Tab | change day                                                              |
+| u / d              | move the choice up / down                                               |
+| t                  | move to top                                                             |
+| x or Delete        | remove the choice                                                       |
+| X                  | skip the whole day                                                      |
+| a                  | add a food from that day's menu (inserted below the highlighted one)    |
+| r / R              | reset this day / all days to the default order                          |
+| p                  | existing reservations: REPLACE (only by something ranked higher) / KEEP |
+| s                  | save                                                                    |
+| ?                  | help                                                                    |
+| Esc or q           | back (asks if there are unsaved changes)                                |
 
-## Tests
-`python -m unittest discover -s tests` - 33 tests against a mock of the site (failures injected: 503, HTML, lost replies, expired session, sold-out foods...).
+Default order: asman high, kaj high, mah high, shaher high, kaj low, mah low, shaher low, asman low, central self high.
+
+## Reserve screen
+
+`d` LIVE / DRY RUN (dry run sends nothing) - `t` change the opening time (saved in `settings.json`, default
+**Monday 20:30 Tehran time**) - `n` start immediately instead of waiting -
+`p` days in parallel / one by one - `[` `]` time limit - Enter starts (LIVE asks for confirmation) - Esc goes back.
+On the live screen Esc cancels. Keep the window open and the PC awake; the log is also in `logs/tui-*.log`.
+
+**Try it first:** Reserve food -> press `n` and `d` (immediately + dry run) -> Enter.
+
+## How the start time works
+
+The clock is only a guide. While waiting, the script reads the site's own status for next week's meals
+("outside the reservation schedule range" -> "active") and:
+
+- starts **early** if the site opens before the configured time,
+- keeps **waiting past** the configured time while the site still says it is closed (up to 3 hours), instead of
+  sending requests that would be refused,
+- falls back to the clock if the status cannot be understood. A dry run never waits for the site.
+  So a wrong opening time costs you nothing as long as the program is running and your PC is awake.
+
+## Notes
+
+- Terminal at least 80x24. If the boxes look broken use `py tui.py --ascii`.
+- With little credit, days can compete for it when run in parallel; use "one by one" (`p`) so earlier days get the money first.
+- A day whose every choice fails for lack of credit is given up on quickly instead of retrying for the whole time limit.
+- The plain command-line version still works: `py main.py`.
+- Tests: `python -m unittest discover -s tests` (83 tests: fake terminal, mock site, a fake login page with a captcha).
