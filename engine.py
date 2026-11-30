@@ -32,10 +32,10 @@ from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import Callable, Dict, List, Optional, Tuple
 
-from iut_api import (CREDIT_WARN_BELOW, Choice, Existing, IUTClient, IUTError, LoginError, Outcome,
+from iut_api import (CREDIT_WARN_BELOW, Choice, norm, Existing, IUTClient, IUTError, LoginError, Outcome,
                      SessionExpired, SlotInfo, TransportError, Week, add_item, cancel_applied,
                      cancel_item, classify_add)
-from prefs import Preferences, build_preferences, fa
+from prefs import ALLOWED_DAY_IDS, Preferences, build_preferences, fa
 
 log = logging.getLogger("iut.engine")
 
@@ -50,15 +50,16 @@ def _tehran_tz():
 
 
 TEHRAN = _tehran_tz()
-OPEN_WEEKDAY, OPEN_HOUR, OPEN_MINUTE = 0, 18, 30       # Monday 18:30 (Python: Monday == 0)
+OPEN_WEEKDAY, OPEN_HOUR, OPEN_MINUTE = 0, 20, 30       # default: Monday 20:30 (Python: Monday == 0); configurable
 
 
-def opening_time(now: datetime, window_minutes: int = 240) -> Tuple[datetime, bool]:
-    """Next Monday 18:30 Tehran time. Returns (target, already_open).
+def opening_time(now: datetime, window_minutes: int = 240, weekday: int = OPEN_WEEKDAY,
+                 hour: int = OPEN_HOUR, minute: int = OPEN_MINUTE) -> Tuple[datetime, bool]:
+    """Next opening moment (Tehran time). Returns (target, already_open).
     already_open is True when we are within `window_minutes` after that moment."""
     now = now.astimezone(TEHRAN)
-    target = now.replace(hour=OPEN_HOUR, minute=OPEN_MINUTE, second=0, microsecond=0)
-    target += timedelta(days=(OPEN_WEEKDAY - now.weekday()) % 7)
+    target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    target += timedelta(days=(weekday - now.weekday()) % 7)
     if target <= now:
         if now - target < timedelta(minutes=window_minutes):
             return target, True
@@ -93,6 +94,8 @@ class DayPlan:
     cands: List[Choice] = field(default_factory=list)
     idx: int = 0
     passes: int = 0
+    credit_hits: int = 0          # choices refused for lack of credit in the current pass
+    credit_passes: int = 0        # consecutive passes where EVERY choice was refused for lack of credit
     unknown: int = 0
     transport_errors: int = 0
     bugs: int = 0
@@ -224,8 +227,17 @@ class ReserveEngine:
             return
         p.idx = 0
         p.passes += 1
+        credit_only = p.credit_hits >= len(p.cands)
+        p.credit_hits = 0
         if p.existing is not None:
             p.status, p.note = Status.KEPT, "no better choice available; kept existing reservation"
+        elif credit_only:
+            p.credit_passes += 1
+            if p.credit_passes >= 2:
+                p.status, p.note = Status.FAILED, "not enough credit for any of your choices"
+                log.warning("[%s] not enough credit for any choice - giving up on this day", self._tag(p))
+            else:
+                self._pause(self.cfg.pass_interval)
         elif p.passes >= self.cfg.max_passes:
             p.status, p.note = Status.FAILED, "every choice refused"
         else:
@@ -291,7 +303,10 @@ class ReserveEngine:
                                   add.reserve_id or 0, add.reserve_number)
         elif outcome in (Outcome.FULL, Outcome.NO_CREDIT):
             if outcome == Outcome.NO_CREDIT:
+                p.credit_hits += 1
                 log.warning("[%s] not enough credit for %s", self._tag(p), cand.food_name)
+            else:
+                p.credit_passes = 0
             self._advance(p)
         else:
             p.unknown += 1
@@ -372,9 +387,31 @@ class ReserveEngine:
 
 
 # --------------------------------------------------------------------------- orchestration
+CLOSED_TOKEN = norm("خارج از محدوده")     # "outside the reservation schedule range" (seen before registration opens)
+OPEN_TITLE = norm("فعال")                  # "active"
+
+
+def site_state(week: Optional[Week]) -> str:
+    """What the SITE says about the days we reserve: 'open', 'closed' or 'unknown'."""
+    if not week:
+        return "unknown"
+    titles = [norm(s.state_title) for s in week.slots if s.options and s.info.day_id in ALLOWED_DAY_IDS]
+    if not titles:
+        return "unknown"
+    if any(t == OPEN_TITLE for t in titles):
+        return "open"
+    if all(CLOSED_TOKEN in t for t in titles):
+        return "closed"
+    return "unknown"
+
+
 @dataclass
 class Timing:
-    keepalive_every: float = 120.0
+    keepalive_every: float = 30.0      # while waiting: look at the site this often (also keeps the session alive)
+    watch_every: float = 20.0
+    gate_poll: float = 1.0             # near / after the opening time: look at the site this often
+    near_window: float = 180.0
+    max_gate_wait: float = 10800.0     # never wait more than 3 h past the opening time for the site to say "open"
     relogin_lead: float = 180.0        # fresh login this long before the opening
     prewarm_lead: float = 45.0         # refresh token / read the week / check credit
     start_early: float = 0.35          # begin slightly before 18:30:00 (retries cover "not open yet")
@@ -391,14 +428,35 @@ def credit_warning(credit: Optional[int]) -> Optional[str]:
 def run_reservation(client: IUTClient, prefs: Preferences, target_ts: float, cfg: EngineConfig,
                     timing: Timing = Timing(), *, now: Callable[[], float] = time.time,
                     sleep: Callable[[float], None] = time.sleep, out: Callable[[str], None] = print,
-                    stop: Optional[threading.Event] = None) -> Tuple[List[DayPlan], Dict[str, Optional[Existing]]]:
+                    stop: Optional[threading.Event] = None,
+                    on_plans: Optional[Callable[[List[DayPlan]], None]] = None
+                    ) -> Tuple[List[DayPlan], Dict[str, Optional[Existing]]]:
+    """Wait for registration to open, then reserve.
+
+    The clock (`target_ts`) is only a guide. The script also reads the site's own status
+    ("outside the reservation schedule range" -> "active") and
+      * starts EARLY if the site opens before the configured time,
+      * keeps WAITING past the configured time while the site still says it is closed
+        (up to `timing.max_gate_wait`), instead of firing requests that are refused,
+      * falls back to the clock when the status cannot be understood.
+    A dry run never waits for the site."""
     stop = stop or threading.Event()
     start_remaining = target_ts - now()
-    relogged = start_remaining <= timing.relogin_lead
-    next_ka = now() + timing.keepalive_every
+    relogged = start_remaining <= timing.relogin_lead or getattr(client, "interactive", False)   # no captcha pop-up at the crunch
+    next_watch = now()                      # look at the site right away
     last_print = 0.0
+    state = "unknown"
+    opened_early = False
 
-    # ---- phase 1: wait (keep the session alive, log in fresh shortly before) ----
+    def look(timeout=(3.0, 8.0)) -> Tuple[str, Optional[Week]]:
+        try:
+            w = client.get_week(1, current_week_start=prefs.current_week_start, timeout=timeout)
+        except IUTError as e:
+            log.debug("site check failed: %s", e)
+            return "unknown", None
+        return site_state(w), w
+
+    # ---- phase 1: wait (watch the site, log in fresh shortly before) ----------
     while not stop.is_set():
         rem = target_ts - now()
         if rem <= timing.prewarm_lead:
@@ -411,18 +469,22 @@ def run_reservation(client: IUTClient, prefs: Preferences, target_ts: float, cfg
                 raise
             except IUTError as e:
                 log.warning("fresh login failed (%s) - keeping the old session", e)
-        elif now() >= next_ka:
-            next_ka = now() + timing.keepalive_every
-            try:
-                client.keepalive()
-            except IUTError as e:
-                log.warning("keep-alive failed: %s", e)
+        elif now() >= next_watch:
+            next_watch = now() + timing.keepalive_every
+            new_state, _ = look()
+            if new_state != state:
+                log.info("site status: %s", new_state)
+                state = new_state
+            if state == "open" and not cfg.dry_run:
+                out("  the site is already OPEN - starting now")
+                opened_early = True
+                break
         if now() - last_print >= (1.0 if rem < 120 else 30.0):
             last_print = now()
-            out(f"  waiting for registration to open: {fmt_remaining(rem)}")
+            out(f"  waiting for registration to open: {fmt_remaining(rem)}   (site: {state})")
         next_event = (rem - timing.relogin_lead) if (not relogged and rem > timing.relogin_lead) \
             else (rem - timing.prewarm_lead)
-        sleep(max(0.01, min(1.0, next_event)))
+        sleep(max(0.01, min(1.0, next_event, max(0.01, next_watch - now()))))
     if stop.is_set():
         return [], {}
 
@@ -441,6 +503,7 @@ def run_reservation(client: IUTClient, prefs: Preferences, target_ts: float, cfg
         states = sorted({sl.state_title for sl in week.slots if sl.options and sl.state_title})
         if states:
             out('  site status for that week: ' + ' / '.join(fa(x) for x in states))
+        state = site_state(week)
     credit = None
     try:
         credit = client.get_credit()
@@ -463,19 +526,51 @@ def run_reservation(client: IUTClient, prefs: Preferences, target_ts: float, cfg
         return make_plans(prefs, week_)
 
     plans = plans_from(week)
+    if on_plans:
+        on_plans(plans)
     menu_visible = bool(week and any(s.options for s in week.slots))
     if not menu_visible:
         out("  note: next week's menu is not visible yet; I will keep polling for it once the time comes.")
 
-    # ---- phase 3: spin to the exact moment -----------------------------------------
-    while not stop.is_set():
-        rem = target_ts - timing.start_early - now()
-        if rem <= 0:
+    # ---- phase 3: gate - go when the SITE says open (the clock is only the fallback) ---------
+    latest = week
+    last_poll, last_print = 0.0, 0.0
+    passed_notice = False
+    give_up_at = target_ts + timing.max_gate_wait
+    while not stop.is_set() and not opened_early:
+        t = now()
+        if state == "open" and not cfg.dry_run:
+            out("  the site says OPEN")
             break
-        if rem > 5 and now() - last_print >= 5:
-            last_print = now()
-            out(f"  T-{rem + timing.start_early:.0f}s ...")
-        sleep(min(0.2, max(0.002, rem / 2)))
+        near = abs(target_ts - t) < timing.near_window or t > target_ts
+        if t - last_poll >= (timing.gate_poll if near else timing.watch_every):
+            last_poll = t
+            new_state, w2 = look((2.0, 4.0))
+            if w2 is not None:
+                latest = w2
+            if new_state != state:
+                log.info("site status: %s", new_state)
+                out(f"  site status: {new_state}")
+                state = new_state
+            if state == "open" and not cfg.dry_run:
+                out("  the site says OPEN")
+                break
+        if cfg.dry_run and t >= target_ts - timing.start_early:
+            break                                                   # a dry run never waits for the site
+        if t >= target_ts - timing.start_early and state != "closed":
+            break                                                   # clock says go and the site does not object
+        if t >= give_up_at:
+            out("  gave up waiting for the site to open; trying anyway")
+            break
+        if t - last_print >= 5 or (t >= target_ts and not passed_notice):
+            last_print = t
+            passed_notice = passed_notice or t >= target_ts
+            if t < target_ts:
+                out(f"  waiting for registration to open: {fmt_remaining(target_ts - t)}   (site: {state})")
+            else:
+                out(f"  waiting for registration to open: configured time passed {fmt_remaining(t - target_ts)} ago, "
+                    f"site still says {state}")
+        sleep(0.1 if near else 0.5)
     if stop.is_set():
         return plans, {}
 
@@ -489,9 +584,13 @@ def run_reservation(client: IUTClient, prefs: Preferences, target_ts: float, cfg
             except IUTError:
                 week = None
             if week and any(s.options for s in week.slots):
-                plans = plans_from(week)
+                latest = week
                 break
             sleep(timing.menu_poll)
+    if latest is not None and any(sl.options for sl in latest.slots):
+        plans = plans_from(latest)                                  # freshest ids / existing reservations
+        if on_plans:
+            on_plans(plans)
     engine = ReserveEngine(client, plans, cfg, week_start=prefs.current_week_start, stop=stop)
     engine.run()
     actual = engine.final_check()

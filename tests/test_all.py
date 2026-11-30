@@ -10,7 +10,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import mock_site as ms                                    # noqa: E402
 from engine import (TEHRAN, EngineConfig, ReserveEngine, Status, Timing, credit_warning,  # noqa: E402
-                    make_plans, opening_time, run_reservation)
+                    make_plans, opening_time, run_reservation, site_state)
 from iut_api import IUTClient, Outcome, classify_add, ItemResult, norm  # noqa: E402
 from prefs import (DayPrefs, apply_command, build_preferences, default_choices, interactive_edit,  # noqa: E402
                    load_preferences, save_preferences, tiered)
@@ -156,6 +156,15 @@ class TestReserve(Base):
         plans, actual = self.run_engine(parallel=False, deadline_seconds=3)
         self.assertEqual(plans[0].result.label, "mah/low")
 
+    def test_not_enough_credit_for_anything_stops_early(self):
+        self.site.credit = 10_000                      # cannot afford even the 50,000 sandwich
+        t0 = time.time()
+        plans, actual = self.run_engine(deadline_seconds=30)
+        self.assertLess(time.time() - t0, 10)           # gave up instead of hammering for 30 s
+        self.assertTrue(all(p.status == Status.FAILED and "credit" in p.note for p in plans))
+        self.assertTrue(all(p.attempts <= 2 * 9 + 2 for p in plans))
+        self.assertTrue(all(v is None for v in actual.values()))
+
     def test_unknown_refusal_is_retried_then_skipped(self):
         orig = self.site.process
         calls = {"n": 0}
@@ -213,7 +222,9 @@ class TestOrchestration(Base):
     def test_full_run_waits_then_reserves(self):
         out = []
         target = time.time() + 2.5
-        tm = Timing(keepalive_every=0.5, relogin_lead=2.0, prewarm_lead=1.5, start_early=0.1)
+        self.site.open_at = target
+        tm = Timing(keepalive_every=0.5, relogin_lead=2.0, prewarm_lead=1.5, start_early=0.1, gate_poll=0.1,
+                    watch_every=0.2, near_window=100)
         before = self.logins
         t0 = time.time()
         plans, actual = run_reservation(self.client, self.prefs, target, EngineConfig(**FAST), tm, out=out.append)
@@ -221,8 +232,7 @@ class TestOrchestration(Base):
         self.assertEqual(self.logins, before + 1)                    # fresh login before opening
         self.assertTrue(all(a is not None for a in actual.values()))
         self.assertTrue(any("GO" in l for l in out))
-        first_post_time = self.site.posts and True
-        self.assertTrue(first_post_time)
+        self.assertEqual([x for x in self.site.post_times if x < target - 0.2], [])   # nothing sent while closed
 
     def test_stale_preferences_fall_back_to_defaults(self):
         self.prefs.week_first = "1405/01/01"
@@ -239,6 +249,120 @@ class TestOrchestration(Base):
         run_reservation(self.client, self.prefs, time.time() + 0.8, EngineConfig(**FAST, dry_run=True), tm, out=out.append)
         self.assertTrue(any("WARNING" in l and "credit" in l for l in out))
 
+    def test_manual_login_session_is_not_refreshed_before_the_opening(self):
+        c = IUTClient(self.url, interactive=True, login_func=self.client._login_func, timeout=(1.0, 0.6))
+        c.login()
+        before = self.logins
+        target = time.time() + 2.5
+        self.site.open_at = target
+        tm = Timing(keepalive_every=0.5, relogin_lead=2.0, prewarm_lead=1.5, start_early=0.1, gate_poll=0.1,
+                    watch_every=0.2, near_window=100)
+        plans, actual = run_reservation(c, self.prefs, target, EngineConfig(**FAST), tm, out=lambda s: None)
+        self.assertEqual(self.logins, before)                    # no browser/captcha pop-up at the crunch
+        self.assertTrue(all(v is not None for v in actual.values()))
+
+    def test_interactive_client_needs_no_credentials(self):
+        c = IUTClient(self.url, interactive=True, login_func=self.client._login_func, timeout=(1.0, 0.6))
+        c.login()                                                # no username/password given: fine
+        self.assertGreater(c.get_credit(), 0)
+        plain = IUTClient(self.url, login_func=self.client._login_func)
+        with self.assertRaises(Exception):
+            plain.login()                                        # automatic mode still insists on credentials
+
+
+class TestGate(Base):
+    """The script follows the SITE's own open/closed status; the clock is only a fallback."""
+    TM = dict(keepalive_every=0.2, watch_every=0.2, gate_poll=0.1, near_window=1000, relogin_lead=0,
+              prewarm_lead=0.3, start_early=0.05)
+
+    def go(self, target_in, tm=None, cfg=None, **kw):
+        out = []
+        t0 = time.time()
+        plans, actual = run_reservation(self.client, self.prefs, t0 + target_in, cfg or EngineConfig(**FAST),
+                                        tm or Timing(**self.TM), out=out.append, **kw)
+        return plans, actual, out, time.time() - t0
+
+    def test_site_state_reading(self):
+        self.site.open_at = time.time() + 100
+        self.assertEqual(site_state(self.client.get_week(1)), "closed")
+        self.site.open_at = 0
+        self.assertEqual(site_state(self.client.get_week(1)), "open")
+        self.site.state_override = ("وضعیت ناشناخته", 7)
+        self.assertEqual(site_state(self.client.get_week(1)), "unknown")
+        self.assertEqual(site_state(None), "unknown")
+
+    def test_waits_past_the_configured_time_while_the_site_is_closed(self):
+        now = time.time()
+        self.site.open_at = now + 3.0                           # the site really opens 2 s AFTER the configured time
+        plans, actual, out, took = self.go(1.0)
+        self.assertGreaterEqual(took, 2.9)
+        self.assertEqual([x for x in self.site.post_times if x < self.site.open_at], [])      # nothing sent while closed
+        self.assertTrue(all(a is not None for a in actual.values()))
+        self.assertTrue(any("still says closed" in l for l in out))
+
+    def test_starts_early_when_the_site_opens_before_the_configured_time(self):
+        self.site.open_at = time.time() + 1.0
+        plans, actual, out, took = self.go(60.0)                # configured time is a minute away
+        self.assertLess(took, 12)
+        self.assertTrue(all(a is not None for a in actual.values()))
+        self.assertTrue(any("OPEN" in l for l in out))
+
+    def test_unreadable_status_falls_back_to_the_clock(self):
+        self.site.state_override = ("وضعیت ناشناخته", 7)
+        plans, actual, out, took = self.go(1.2)
+        self.assertGreaterEqual(took, 1.0)
+        self.assertTrue(all(a is not None for a in actual.values()))
+
+    def test_dry_run_never_waits_for_the_site(self):
+        self.site.open_at = time.time() + 1000
+        plans, actual, out, took = self.go(0.0, cfg=EngineConfig(**FAST, dry_run=True))
+        self.assertLess(took, 10)
+        self.assertTrue(all(p.status == Status.DONE for p in plans))
+        self.assertEqual(self.site.posts, [])
+
+    def test_gives_up_waiting_after_max_gate_wait(self):
+        self.site.open_at = time.time() + 1000
+        tm = Timing(**{**self.TM, "max_gate_wait": 1.0})
+        plans, actual, out, took = self.go(0.0, tm=tm, cfg=EngineConfig(**{**FAST, "deadline_seconds": 1.0}))
+        self.assertLess(took, 15)
+        self.assertTrue(any("gave up waiting" in l for l in out))
+        self.assertTrue(all(p.status == Status.TIMEOUT for p in plans))
+
+    def test_stop_event_ends_the_wait(self):
+        import threading
+        self.site.open_at = time.time() + 1000
+        stop = threading.Event()
+        threading.Timer(0.6, stop.set).start()
+        plans, actual, out, took = self.go(0.0, stop=stop)
+        self.assertLess(took, 5)
+        self.assertEqual(self.site.posts, [])
+
+
+class TestSettings(unittest.TestCase):
+    def test_parse_and_roundtrip(self):
+        from settings import Settings, load_settings, parse_hhmm, save_settings
+        self.assertEqual(parse_hhmm("20:30"), (20, 30))
+        self.assertEqual(parse_hhmm(" 9.05 "), (9, 5))
+        for bad in ("25:00", "20:61", "abc", "20", "20:30:10", ""):
+            with self.assertRaises(ValueError):
+                parse_hhmm(bad)
+        import tempfile
+        from pathlib import Path
+        p = Path(tempfile.mkdtemp()) / "s.json"
+        self.assertEqual(load_settings(p), Settings())                      # missing file -> defaults (Monday 20:30)
+        save_settings(Settings(0, 21, 15), p)
+        self.assertEqual(load_settings(p), Settings(0, 21, 15))
+        p.write_text("not json")
+        self.assertEqual(load_settings(p), Settings())                      # corrupt file -> defaults
+        p.write_text('{"open_hour": 99}')
+        self.assertEqual(load_settings(p), Settings())                      # invalid values -> defaults
+        self.assertEqual((Settings().open_hour, Settings().open_minute), (20, 30))
+        self.assertEqual(Settings().login_mode, "manual")                        # the site has a captcha now
+        p.write_text('{"login_mode": "auto"}')
+        self.assertEqual(load_settings(p).login_mode, "auto")
+        p.write_text('{"login_mode": "bogus"}')
+        self.assertEqual(load_settings(p).login_mode, "manual")
+
 
 class TestMisc(unittest.TestCase):
     def test_credit_warning_threshold(self):
@@ -248,17 +372,24 @@ class TestMisc(unittest.TestCase):
     def test_opening_time(self):
         def t(y, m, d, hh, mm):
             return datetime(y, m, d, hh, mm, tzinfo=TEHRAN)
-        # 2026-11-16 is a Monday
+        # 2026-11-16 is a Monday. Default opening is Monday 20:30.
         tgt, open_ = opening_time(t(2026, 11, 13, 10, 0))
-        self.assertEqual((tgt.weekday(), tgt.hour, tgt.minute, tgt.day, open_), (0, 18, 30, 16, False))
+        self.assertEqual((tgt.weekday(), tgt.hour, tgt.minute, tgt.day, open_), (0, 20, 30, 16, False))
         tgt, open_ = opening_time(t(2026, 11, 16, 9, 0))
         self.assertEqual((tgt.day, open_), (16, False))
-        tgt, open_ = opening_time(t(2026, 11, 16, 18, 45))
+        tgt, open_ = opening_time(t(2026, 11, 16, 20, 45))
         self.assertEqual((tgt.day, open_), (16, True))
         tgt, open_ = opening_time(t(2026, 11, 16, 23, 59))
+        self.assertEqual((tgt.day, open_), (16, True))                      # still inside the 4 h window
+        tgt, open_ = opening_time(t(2026, 11, 17, 8, 0))
         self.assertEqual((tgt.day, open_), (23, False))
-        tgt, _ = opening_time(t(2026, 11, 17, 8, 0))
-        self.assertEqual(tgt.day, 23)
+        # configurable: the old 18:30 and another weekday
+        tgt, open_ = opening_time(t(2026, 11, 16, 18, 45), hour=18, minute=30)
+        self.assertEqual((tgt.day, open_), (16, True))
+        tgt, open_ = opening_time(t(2026, 11, 16, 23, 59), hour=18, minute=30)
+        self.assertEqual((tgt.day, open_), (23, False))
+        tgt, _ = opening_time(t(2026, 11, 16, 10, 0), weekday=2, hour=8, minute=0)
+        self.assertEqual((tgt.weekday(), tgt.day, tgt.hour), (2, 18, 8))
 
     def test_classify(self):
         mk = lambda **k: ItemResult(**{"row": 2, "op": 1, "food_id": 1, "self_id": 1, "code": None, "message": "",

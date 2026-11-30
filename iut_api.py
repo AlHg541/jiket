@@ -412,6 +412,58 @@ def browser_login(username: str, password: str, *, base_url: str = BASE_URL,
             browser.close()
 
 
+def interactive_login(username: Optional[str] = None, password: Optional[str] = None, *,
+                      base_url: str = BASE_URL, headless: bool = False,
+                      timeout_ms: int = 300_000) -> List[Dict[str, Any]]:
+    """Open a VISIBLE browser on the login page; the human logs in (solving the captcha) and this
+    function returns the session cookies as soon as the login has completed.
+
+    If username/password are given they are typed into the form for convenience, but nothing is
+    submitted - the person clicks the login button themselves."""
+    try:
+        from playwright.sync_api import TimeoutError as PWTimeout
+        from playwright.sync_api import sync_playwright
+    except ImportError as e:  # pragma: no cover
+        raise IUTError("Playwright is not installed: python -m pip install playwright") from e
+
+    with sync_playwright() as pw:
+        browser = _launch_browser(pw, headless)
+        try:
+            ctx = browser.new_context(locale="fa-IR")
+            page = ctx.new_page()
+            page.set_default_timeout(30_000)
+            try:
+                page.goto(base_url + "/", wait_until="domcontentloaded")
+                page.wait_for_selector("#username", timeout=20_000)
+                if username:
+                    page.fill("#username", username)
+                if password:
+                    page.fill("#password", password)
+            except PWTimeout:
+                pass                                   # let the person continue by hand
+            deadline = time.time() + timeout_ms / 1000
+            while time.time() < deadline:
+                try:
+                    if page.is_closed():
+                        raise LoginError("The login window was closed before the login finished.")
+                    cookies = ctx.cookies()
+                    done = any(c["name"] == "JahangostarSetare" for c in cookies) and "/identity/" not in page.url
+                except LoginError:
+                    raise
+                except Exception:                      # window closed / navigating
+                    raise LoginError("The login window was closed before the login finished.")
+                if done:
+                    time.sleep(0.6)                    # let the redirect chain settle
+                    return ctx.cookies()
+                time.sleep(0.4)
+            raise LoginError(f"The login was not completed within {max(1, timeout_ms // 60000)} minutes.")
+        finally:
+            try:
+                browser.close()
+            except Exception:
+                pass
+
+
 # --------------------------------------------------------------------------- client
 _TOKEN_TAG = re.compile(r"<input[^>]*name=[\"']__RequestVerificationToken[\"'][^>]*>", re.I)
 _VALUE_ATTR = re.compile(r"value=[\"']([^\"']+)[\"']", re.I)
@@ -420,10 +472,13 @@ _VALUE_ATTR = re.compile(r"value=[\"']([^\"']+)[\"']", re.I)
 class IUTClient:
     def __init__(self, base_url: str = BASE_URL, *, username: Optional[str] = None,
                  password: Optional[str] = None, login_func: Optional[Callable[..., list]] = None,
-                 timeout: Tuple[float, float] = (5.0, 20.0), headless: bool = True):
+                 timeout: Tuple[float, float] = (5.0, 20.0), headless: bool = True,
+                 interactive: bool = False, notify: Optional[Callable[[str], None]] = None):
         self.base_url = base_url.rstrip("/")
         self.username, self.password = username, password
-        self._login_func = login_func or browser_login
+        self.interactive = interactive          # a person logs in (captcha) in a visible browser
+        self.notify = notify                    # called when a person is needed to log in again
+        self._login_func = login_func or (interactive_login if interactive else browser_login)
         self.timeout = timeout
         self.headless = headless
         self.s = requests.Session()
@@ -445,12 +500,14 @@ class IUTClient:
 
     def login(self) -> None:
         """Full login (browser) + fetch the XSRF token. Raises LoginError on bad credentials."""
-        if not self.username or not self.password:
+        if not self.interactive and (not self.username or not self.password):
             raise LoginError("No username/password configured.")
         with self._login_lock:
-            log.info("logging in as %s ...", self.username)
+            log.info("logging in (%s) ...", "manual, with captcha" if self.interactive else self.username)
+            if self.interactive and self.notify:
+                self.notify("A browser window is opening: please log in there and solve the captcha.")
             cookies = self._login_func(self.username, self.password, base_url=self.base_url,
-                                       headless=self.headless)
+                                       headless=False if self.interactive else self.headless)
             self._install_cookies(cookies)
             self.refresh_token()
             self._generation += 1
@@ -485,7 +542,7 @@ class IUTClient:
         with self._login_lock:
             if self._generation != seen_generation:
                 return                      # another thread already logged in again
-            if not self.username:
+            if not self.username and not self.interactive:
                 raise SessionExpired("session expired and no credentials to log in again")
             log.warning("session expired -> logging in again")
             self.login()
